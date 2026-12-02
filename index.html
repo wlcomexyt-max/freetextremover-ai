@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#10131c"><title>FreeTextRemover AI</title>
+<style>
+:root{color-scheme:dark;--bg:#10131c;--panel:#191f2b;--line:#30394a;--accent:#7c8cff;--muted:#aab3c5}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f5f7fb;font:15px system-ui,Arial}
+header{padding:18px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#10131cf2;z-index:5}
+h1{font-size:20px;margin:0}header p{margin:5px 0 0;color:var(--muted);font-size:12px}
+main{max-width:900px;margin:auto;padding:14px;display:grid;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:14px}
+h2{font-size:16px;margin:0 0 12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button,.filebtn,select,input[type=range]{font:inherit}
+button,.filebtn{border:0;border-radius:10px;padding:11px 13px;background:var(--accent);color:white;font-weight:650;cursor:pointer}
+button.secondary,.filebtn.secondary{background:#30394a}button:disabled{opacity:.45;cursor:not-allowed}
+input[type=file]{display:none}label.small{font-size:12px;color:var(--muted)}
+#stage{position:relative;width:100%;background:#05070b;border-radius:10px;overflow:hidden;touch-action:none}
+canvas{display:block;width:100%;height:auto}
+#view{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#mask{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.controls label{font-size:12px;color:var(--muted);display:grid;gap:5px}
+input[type=range]{width:100%}
+.status{font-size:13px;color:#c5cce0;line-height:1.5;white-space:pre-wrap}
+.note{font-size:12px;color:var(--muted);line-height:1.5}
+progress{width:100%;height:9px;accent-color:var(--accent)}
+video{display:none}.pill{font-size:11px;padding:4px 8px;border:1px solid var(--line);border-radius:99px;color:#cbd2e1}
+@media(max-width:520px){main{padding:10px}.card{padding:12px}.controls{grid-template-columns:1fr 1fr}button,.filebtn{padding:10px;font-size:13px}}
+</style>
+</head>
+<body>
+<header><h1>FreeTextRemover <span style="color:#9eacff">AI</span></h1><p>On-device video text removal · No account · No API key</p></header>
+<main>
+<section class="card">
+<h2>1. Upload video</h2>
+<div class="row">
+<label class="filebtn" for="file">Choose video</label><input id="file" type="file" accept="video/*">
+<button id="play" class="secondary" disabled>Play / Pause</button><span class="pill" id="duration">No video loaded</span>
+</div>
+<p class="note">Best results: short clips (5–20 seconds), 720p or lower, text that stays in roughly the same position.</p>
+</section>
+<section class="card">
+<h2>2. Select text to remove</h2>
+<div id="stage"><canvas id="preview" width="640" height="360"></canvas><canvas id="view" width="640" height="360"></canvas><canvas id="mask" width="640" height="360"></canvas></div>
+<div class="controls">
+<label>Brush size <input id="brush" type="range" min="5" max="70" value="24"></label>
+<label>Inpainting radius <input id="radius" type="range" min="2" max="12" value="5"></label>
+</div>
+<div class="row" style="margin-top:10px">
+<button id="brushmode" class="secondary" disabled>Brush: ON</button>
+<button id="erase" class="secondary" disabled>Erase mask</button>
+<button id="clear" class="secondary" disabled>Clear all</button>
+<button id="auto" class="secondary" disabled>Auto-detect text (OCR)</button>
+</div>
+<p class="note">Draw over the text on the video preview. OCR is a helper and may miss stylized, moving or low-contrast text. Inspect and correct the mask manually.</p>
+</section>
+<section class="card">
+<h2>3. Process and export</h2>
+<div class="row">
+<button id="export" disabled>Remove text & export</button>
+<button id="stop" class="secondary" disabled>Stop</button>
+</div>
+<div style="margin-top:12px"><progress id="progress" value="0" max="100"></progress></div>
+<p id="status" class="status">Load a video to begin.</p>
+<a id="download" hidden style="color:#aebaff;font-weight:700" download="text-removed.webm">Download processed video</a>
+<p class="note">Export format: WebM (Chrome-supported). MP4 export is not included in this lightweight ₹0 Android build. Audio is not preserved in this MVP. Processing runs locally in this browser tab; keep the tab open.</p>
+</section>
+<section class="card">
+<h2>How it works</h2>
+<p class="note">The app creates a mask over the text and applies OpenCV inpainting to each video frame. OCR uses Tesseract.js to suggest text regions. This is classical frame-by-frame inpainting, not Vmake's full temporal AI model, so moving backgrounds, large text areas and camera motion can leave artifacts.</p>
+</section>
+</main>
+<video id="video" playsinline crossorigin="anonymous"></video>
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'), preview=$('preview'), pctx=preview.getContext('2d'), mask=$('mask'), mctx=mask.getContext('2d'), view=$('view'), vctx=view.getContext('2d');
+let cvReady=false, cvLoading=false, fileURL=null, drawing=false, brushOn=true, erase=false, raf=0, processing=false;
+function status(t){$('status').textContent=t}
+function enable(yes){['play','brushmode','erase','clear','auto','export'].forEach(id=>$(id).disabled=!yes)}
+function loadScript(src){return new Promise((res,rej)=>{let s=document.createElement('script');s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s)})}
+async function ensureCV(){
+ if(cvReady)return;
+ if(cvLoading){while(!cvReady)await new Promise(r=>setTimeout(r,250));return}
+ cvLoading=true;status('Loading OpenCV.js… (first load needs internet)');
+ await loadScript('https://docs.opencv.org/4.x/opencv.js');
+ await new Promise((resolve,reject)=>{let start=Date.now();let timer=setInterval(()=>{if(window.cv&&cv.Mat){clearInterval(timer);cvReady=true;resolve()}else if(Date.now()-start>90000){clearInterval(timer);reject(new Error('OpenCV did not initialize'))}},200)});
+}
+function fitCanvas(w,h){[preview,mask,view].forEach(c=>{c.width=w;c.height=h});mctx.clearRect(0,0,w,h)}
+$('file').addEventListener('change',e=>{
+ const f=e.target.files[0];if(!f)return;
+ if(fileURL)URL.revokeObjectURL(fileURL);fileURL=URL.createObjectURL(f);video.src=fileURL;
+ video.onloadedmetadata=()=>{let scale=Math.min(1,960/video.videoWidth,540/video.videoHeight);let w=Math.max(2,Math.round(video.videoWidth*scale)),h=Math.max(2,Math.round(video.videoHeight*scale));fitCanvas(w,h);$('duration').textContent=`${video.duration.toFixed(1)} sec · ${w}×${h}`;enable(true);drawFrame();status('Video ready. Pause on a clear frame, then paint over the text.');$('download').hidden=true};
+});
+function drawFrame(){if(!video.videoWidth)return;pctx.drawImage(video,0,0,preview.width,preview.height)}
+video.addEventListener('timeupdate',()=>{if(!processing)drawFrame()});
+$('play').onclick=()=>{if(video.paused)video.play();else video.pause()};
+$('brushmode').onclick=()=>{brushOn=!brushOn;$('brushmode').textContent='Brush: '+(brushOn?'ON':'OFF')};
+$('erase').onclick=()=>{erase=!erase;$('erase').textContent=erase?'Erase: ON':'Erase mask'};
+$('clear').onclick=()=>mctx.clearRect(0,0,mask.width,mask.height);
+function coords(e){const r=mask.getBoundingClientRect();return {x:(e.clientX-r.left)*mask.width/r.width,y:(e.clientY-r.top)*mask.height/r.height}}
+mask.addEventListener('pointerdown',e=>{if(!brushOn||processing||!video.src)return;drawing=true;mask.setPointerCapture(e.pointerId);paint(e)});
+mask.addEventListener('pointermove',e=>{if(drawing)paint(e)});
+mask.addEventListener('pointerup',()=>drawing=false);mask.addEventListener('pointercancel',()=>drawing=false);
+function paint(e){const q=coords(e),b=Number($('brush').value);mctx.globalCompositeOperation=erase?'destination-out':'source-over';mctx.fillStyle='rgba(255,60,80,.55)';mctx.strokeStyle='rgba(255,60,80,.55)';mctx.lineWidth=b;mctx.lineCap='round';mctx.lineJoin='round';mctx.beginPath();mctx.arc(q.x,q.y,b/2,0,Math.PI*2);mctx.fill();mctx.globalCompositeOperation='source-over'}
+$('auto').onclick=async()=>{
+ if(!video.src)return;video.pause();drawFrame();status('Loading OCR engine…');
+ try{
+ await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js');
+ const worker=await Tesseract.createWorker('eng');const result=await worker.recognize(preview);
+ let count=0;mctx.fillStyle='rgba(255,60,80,.45)';
+ for(const word of result.data.words||[]){if((word.confidence||0)<45)continue;let b=word.bbox,pad=4;mctx.fillRect(Math.max(0,b.x0-pad),Math.max(0,b.y0-pad),Math.min(mask.width,b.x1+pad)-Math.max(0,b.x0-pad),Math.min(mask.height,b.y1+pad)-Math.max(0,b.y0-pad));count++}
+ await worker.terminate();status(`OCR suggested ${count} text regions on this frame. Review the red mask, add/remove areas manually, then export. OCR does not track text through motion.`);
+ }catch(err){status('OCR failed: '+err.message+' — use the manual brush.')}
+};
+async function processFrame(){
+ await ensureCV();
+ const w=preview.width,h=preview.height;
+ const streamCanvas=document.createElement('canvas');streamCanvas.width=w;streamCanvas.height=h;const sctx=streamCanvas.getContext('2d');
+ const outStream=streamCanvas.captureStream(24);
+ const mime=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(x=>MediaRecorder.isTypeSupported(x));
+ if(!mime)throw new Error('This browser does not support WebM recording.');
+ const recorder=new MediaRecorder(outStream,{mimeType:mime,videoBitsPerSecond:3500000});
+ const chunks=[];recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+ const done=new Promise(resolve=>recorder.onstop=()=>resolve(new Blob(chunks,{type:'video/webm'})));
+ const maskImg=mctx.getImageData(0,0,w,h), maskMat=cv.matFromImageData(maskImg), gray=new cv.Mat();
+ cv.cvtColor(maskMat,gray,cv.COLOR_RGBA2GRAY);cv.threshold(gray,gray,10,255,cv.THRESH_BINARY);
+ const radius=Number($('radius').value), src=cv.Mat.zeros(h,w,cv.CV_8UC4), dst=new cv.Mat();
+ video.pause();video.currentTime=0;await new Promise(r=>video.addEventListener('seeked',r,{once:true}));
+ const fps=24, frameMs=1000/fps, total=Math.max(1,Math.ceil(video.duration*fps));
+ recorder.start(500);processing=true;let stopped=false;
+ for(let i=0;i<total;i++){
+  if(!processing){stopped=true;break}
+  const t=Math.min(video.duration-0.001,i/fps);
+  if(Math.abs(video.currentTime-t)>0.012){video.currentTime=t;await new Promise(r=>video.addEventListener('seeked',r,{once:true}))}
+  sctx.drawImage(video,0,0,w,h);
+  const frame=cv.imread(streamCanvas);cv.cvtColor(frame,rgb,cv.COLOR_RGBA2RGB);cv.inpaint(rgb,gray,dst,radius,cv.INPAINT_TELEA);cv.imshow(streamCanvas,dst);
+  await new Promise(r=>setTimeout(r,frameMs));
+  $('progress').value=Math.round((i+1)/total*100);
+  if(i%12===0)status(`Processing ${i+1}/${total} frames (${Math.round((i+1)/total*100)}%)… Keep this tab open.`);
+  frame.delete();
+ }
+ processing=false;recorder.stop();const blob=await done;outStream.getTracks().forEach(t=>t.stop());
+ [maskMat,gray,rgb,dst].forEach(m=>m.delete());
+ const url=URL.createObjectURL(blob);$('download').href=url;$('download').hidden=false;
+ $('download').textContent='Download processed video ('+(blob.size/1048576).toFixed(1)+' MB)';
+ status(stopped?'Stopped early. Download contains the processed portion.':'Finished! Download your processed WebM video. This MVP exports video only; source audio is not preserved.');
+}
+$('export').onclick=async()=>{
+ if(processing)return; if(!video.src)return;
+ $('export').disabled=true;$('stop').disabled=false;$('progress').value=0;$('download').hidden=true;
+ try{await processFrame()}catch(e){status('Processing error: '+e.message)}finally{processing=false;$('export').disabled=false;$('stop').disabled=true}
+};
+$('stop').onclick=()=>{processing=false;status('Stopping after current frame…')};
+</script>
+</body></html>
